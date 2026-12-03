@@ -2,7 +2,12 @@ import contextlib
 from collections.abc import Callable
 
 import numpy as np
-from matplotlib.path import Path as MplPath
+from matplotlib.patches import Polygon
+from matplotlib.widgets import LassoSelector, RectangleSelector
+
+ROI_DRAW_HINT = "Left-drag: draw ROI (pan and zoom are off while drawing)"
+
+_LINE = {"color": "yellow", "linewidth": 1.0, "alpha": 0.9}
 
 
 def napari_label_color(layer, label_id: int) -> tuple:
@@ -14,236 +19,131 @@ def napari_label_color(layer, label_id: int) -> tuple:
         return (0.5, 0.5, 0.5, 0.8)
 
 
-class PhasorRoiSelector:
-    """Lasso ROI on the phasor plot, painted into a napari Labels layer.
+class PhasorRoiDrawer:
+    """Lasso / rectangle drawing on a phasor plot, plus ROI outlines.
 
-    Each closed lasso gets the next label id: the points inside it are
-    recolored on the plot, and their pixels (per pixel) or objects (per
-    object) are painted into the "Phasor ROI Labels" layer.
+    Only the mouse interaction and the outlines live here: every closed
+    shape is handed to *on_finished* as ``(kind, vertices)`` with vertices
+    an (N, 2) array in (G, S). The owner keeps the ROI list.
 
-    *get_context* is called on every lasso release and returns the panel
-    state the painting depends on: ``per_object`` (bool), ``object_labels``
-    (object id per plotted point, or None), ``mask_layer_name`` (str) and
-    ``dataset`` (xr.Dataset or None).
+    Plots rebuild their axes, so the owner calls :meth:`attach` with the
+    new axes after every draw (it is a no-op while inactive).
     """
 
-    def __init__(self, viewer, canvas, get_context: Callable[[], dict]):
-        self.viewer = viewer
+    def __init__(self, canvas, on_finished: Callable[[str, np.ndarray], None]):
         self._canvas = canvas
-        self._get_context = get_context
-        self.active = False
+        self._on_finished = on_finished
+        self._mode = "lasso"
         self._ax = None
-        self._label_id = 0
-        self._lasso_verts = []
-        self._line = None
-        self._bg = None  # blitting background
-        self._labels_layer = None
-        self._label_data = None
-        self._point_labels = None
-        self._mpl_cids = []
-        self._g = None
-        self._s = None
-        self._scatter = None
-        self._pixel_yx = None
-
-    def set_points(self, ax, g, s, pixel_yx=None) -> None:
-        """Points of a fresh plot; *pixel_yx* = (ys, xs) per point, per pixel."""
-        self._ax = ax
-        self._g = np.asarray(g, dtype=np.float32).ravel()
-        self._s = np.asarray(s, dtype=np.float32).ravel()
-        self._pixel_yx = pixel_yx
-        self._scatter = None
-
-    def start(self) -> None:
-        """Connect the matplotlib mouse events."""
-        self.active = True
-        canvas = self._canvas
-        self._mpl_cids = [
-            canvas.mpl_connect("button_press_event", self._on_press),
-            canvas.mpl_connect("motion_notify_event", self._on_motion),
-            canvas.mpl_connect("button_release_event", self._on_release),
-        ]
-
-    def stop(self) -> None:
-        """Disconnect the mouse events and remove the lasso line."""
-        for cid in self._mpl_cids:
-            self._canvas.mpl_disconnect(cid)
-        self._mpl_cids = []
-        self._bg = None
-        if self._line is not None:
-            with contextlib.suppress(Exception):
-                self._line.remove()
-            self._line = None
-        self._lasso_verts = []
-        self._canvas.draw_idle()
-
-    def finish(self) -> None:
-        """End the session; the next one starts a new Labels layer."""
-        self.stop()
+        self._selector = None
+        self._outlines: list = []
         self.active = False
-        self._label_id = 0
-        self._point_labels = None
-        self._labels_layer = None
-        self._label_data = None
 
-    def _on_press(self, event):
-        if self._ax is None or event.inaxes != self._ax or event.button != 1:
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        """Switch between "lasso" and "rect"."""
+        if mode == self._mode:
             return
-        self._lasso_verts = [(event.xdata, event.ydata)]
-        if self._line is not None:
-            with contextlib.suppress(Exception):
-                self._line.remove()
-        (self._line,) = self._ax.plot(
-            [event.xdata],
-            [event.ydata],
-            color="yellow",
-            linewidth=1.0,
-            alpha=0.8,
-            zorder=20,
-            animated=True,
-        )
-        # Capture static background for blitting (excludes animated artists)
-        self._canvas.draw()
-        self._bg = self._canvas.copy_from_bbox(self._ax.bbox)
+        self._mode = mode
+        if self.active:
+            self.attach(self._ax)
 
-    def _on_motion(self, event):
-        if not self._lasso_verts or event.inaxes != self._ax:
-            return
-        self._lasso_verts.append((event.xdata, event.ydata))
-        xs = [v[0] for v in self._lasso_verts]
-        ys = [v[1] for v in self._lasso_verts]
-        self._line.set_data(xs, ys)
-        self._canvas.restore_region(self._bg)
-        self._ax.draw_artist(self._line)
-        self._canvas.blit(self._ax.bbox)
+    def activate(self, ax) -> None:
+        self.active = True
+        self.attach(ax)
 
-    def _on_release(self, event):
-        if event.button != 1:
-            return
-        if len(self._lasso_verts) < 3:
-            self._lasso_verts = []
-            self._bg = None
-            return
-        verts = self._lasso_verts + [self._lasso_verts[0]]
-        self._lasso_verts = []
-        self._bg = None
-        # Non-animated again, so the closed lasso stays in the normal render
-        self._line.set_animated(False)
-        xs = [v[0] for v in verts]
-        ys = [v[1] for v in verts]
-        self._line.set_data(xs, ys)
-
-        if self._g is None or len(self._g) == 0:
-            return
-
-        inside = MplPath(verts).contains_points(
-            np.column_stack([self._g, self._s])
-        )
-        if not inside.any():
-            return
-
-        self._label_id += 1
-        lbl = self._label_id
-        if self._point_labels is None:
-            self._point_labels = np.zeros(len(self._g), dtype=np.int32)
-        # Later lassos overwrite earlier assignments
-        self._point_labels[inside] = lbl
-
-        context = self._get_context()
-        # Labels layer first, so its colors exist for the scatter
-        self._update_labels_layer(inside, lbl, context)
-        self._update_scatter_colors(context["per_object"])
-
-    def _update_scatter_colors(self, per_obj: bool):
-        """Recolor points: assigned → napari label color, others → grey."""
-        if self._point_labels is None or self._labels_layer is None:
-            return
-        if self._scatter is not None:
-            with contextlib.suppress(Exception):
-                self._scatter.remove()
-        n = len(self._g)
-        colors = np.zeros((n, 4), dtype=np.float32)
-        colors[:, :3] = 0.35
-        colors[:, 3] = 0.5
-        for lbl_id in range(1, self._label_id + 1):
-            mask = self._point_labels == lbl_id
-            if mask.any():
-                colors[mask] = napari_label_color(self._labels_layer, lbl_id)
-                colors[mask, 3] = 0.85
-        self._scatter = self._ax.scatter(
-            self._g,
-            self._s,
-            c=colors,
-            s=50 if per_obj else 3,
-            edgecolors="white" if per_obj else "none",
-            linewidths=0.5 if per_obj else 0,
-            zorder=15,
-        )
+    def deactivate(self) -> None:
+        self.active = False
+        self._drop_selector()
         self._canvas.draw_idle()
 
-    def _update_labels_layer(self, inside_mask: np.ndarray, lbl: int, context):
-        """Paint the pixels behind the selected points into the Labels layer.
-
-        Per object: the selected points are object centroids, so every pixel
-        of those objects in the mask layer is painted (the whole image when
-        there is no mask). Per pixel: the stored pixel coordinates are painted.
-        """
-        ds = context["dataset"]
-        if ds is None:
+    def attach(self, ax) -> None:
+        """Bind the selector to *ax* (the plot's current axes)."""
+        self._ax = ax
+        self._drop_selector()
+        if not self.active or ax is None:
             return
-
-        shape_2d = None
-        for var in ("photon_count", "phasor_g", "mean_arrival_time"):
-            if var in ds:
-                vals = ds[var].values
-                if vals.ndim >= 2:
-                    shape_2d = vals.shape[-2:]
-                break
-        if shape_2d is None:
-            return
-
-        if (
-            self._labels_layer is None
-            or self._labels_layer not in self.viewer.layers
-        ):
-            self._label_data = np.zeros(shape_2d, dtype=np.int32)
-            try:
-                self._labels_layer = self.viewer.add_labels(
-                    self._label_data.copy(), name="Phasor ROI Labels"
-                )
-            except Exception:
-                return
-
-        if context["per_object"]:
-            obj_labels = context["object_labels"]
-            if obj_labels is None:
-                return
-            selected_obj_ids = np.asarray(obj_labels).ravel()[inside_mask]
-            mask_name = context["mask_layer_name"]
-            if mask_name == "None" or mask_name not in self.viewer.layers:
-                self._label_data[:] = lbl
-            else:
-                ldata = np.asarray(self.viewer.layers[mask_name].data)
-                if ldata.ndim > 2:
-                    ldata = ldata.reshape(
-                        -1, ldata.shape[-2], ldata.shape[-1]
-                    )[0]
-                if ldata.shape != shape_2d:
-                    return
-                label_2d = ldata.astype(np.int32)
-                for oid in selected_obj_ids:
-                    if np.isfinite(oid):
-                        self._label_data[label_2d == int(oid)] = lbl
-        elif self._pixel_yx is not None:
-            ys, xs = self._pixel_yx
-            in_ys = ys[inside_mask]
-            in_xs = xs[inside_mask]
-            valid = (
-                (in_ys >= 0)
-                & (in_ys < shape_2d[0])
-                & (in_xs >= 0)
-                & (in_xs < shape_2d[1])
+        if self._mode == "rect":
+            self._selector = RectangleSelector(
+                ax,
+                self._on_rect,
+                useblit=True,
+                button=[1],
+                minspanx=1e-4,
+                minspany=1e-4,
+                spancoords="data",
+                interactive=False,
+                props={**_LINE, "fill": False},
             )
-            self._label_data[in_ys[valid], in_xs[valid]] = lbl
+        else:
+            self._selector = LassoSelector(
+                ax, self._on_lasso, useblit=True, button=[1], props=_LINE
+            )
 
-        self._labels_layer.data = self._label_data.copy()
+    def _drop_selector(self) -> None:
+        if self._selector is not None:
+            with contextlib.suppress(Exception):
+                self._selector.disconnect_events()
+                self._selector.set_visible(False)
+            self._selector = None
+
+    def _on_lasso(self, verts) -> None:
+        v = np.asarray(verts, dtype=np.float64)
+        if len(v) >= 3 and np.isfinite(v).all():
+            self._on_finished("lasso", v)
+
+    def _on_rect(self, eclick, erelease) -> None:
+        g0, s0, g1, s1 = (
+            eclick.xdata,
+            eclick.ydata,
+            erelease.xdata,
+            erelease.ydata,
+        )
+        if None in (g0, s0, g1, s1) or g0 == g1 or s0 == s1:
+            return
+        verts = np.array([(g0, s0), (g1, s0), (g1, s1), (g0, s1)])
+        self._on_finished("rect", verts)
+
+    def draw_outlines(self, ax, rois, colors: dict) -> None:
+        """Draw every ROI as a colored outline with its id.
+
+        *colors* maps roi_id to an RGBA tuple.
+        """
+        for artist in self._outlines:
+            with contextlib.suppress(Exception):
+                artist.remove()
+        self._outlines = []
+        if ax is None:
+            return
+        for roi in rois:
+            rgba = colors.get(roi.roi_id, (1.0, 1.0, 0.0, 1.0))
+            edge = (*rgba[:3], 1.0)
+            fill = (*rgba[:3], 0.12)
+            poly = Polygon(
+                roi.vertices,
+                closed=True,
+                facecolor=fill,
+                edgecolor=edge,
+                linewidth=1.3,
+                zorder=18,
+            )
+            ax.add_patch(poly)
+            # Label at the topmost vertex, so it sits above the shape
+            top = roi.vertices[np.argmax(roi.vertices[:, 1])]
+            txt = ax.text(
+                top[0],
+                top[1],
+                str(roi.roi_id),
+                color=edge,
+                fontsize=8,
+                fontweight="bold",
+                ha="center",
+                va="bottom",
+                zorder=19,
+                clip_on=True,
+            )
+            self._outlines += [poly, txt]
+        self._canvas.draw_idle()

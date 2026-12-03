@@ -21,6 +21,8 @@ from qtpy.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QRadioButton,
     QSizePolicy,
@@ -28,6 +30,7 @@ from qtpy.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -47,6 +50,12 @@ from napari_flopa.core.processing.phasor import (
     calibration_factor,
     irf_delay_from_calibration,
 )
+from napari_flopa.core.processing.phasor_roi import (
+    PhasorRoi,
+    object_label_image,
+    roi_counts,
+    roi_label_image,
+)
 from napari_flopa.ui.state import FlopaState
 from napari_flopa.ui.style import MPL, S, apply_style
 from napari_flopa.ui.widgets.phasor_axes import (
@@ -58,7 +67,8 @@ from napari_flopa.ui.widgets.phasor_axes import (
     negative_note,
 )
 from napari_flopa.ui.widgets.phasor_roi import (
-    PhasorRoiSelector,
+    ROI_DRAW_HINT,
+    PhasorRoiDrawer,
     napari_label_color,
 )
 from napari_flopa.ui.widgets.plot_zoom import ZOOM_HINT, PlotZoom
@@ -67,6 +77,8 @@ from napari_flopa.ui.widgets.status_label import StatusLabel
 # Scatter subsample cap — display only; the CSV export always holds every
 # valid pixel. 300k covers a full 500×500 frame without thinning.
 _MAX_PX = 300_000
+
+_LIVE_ROI_LAYER = "Phasor ROIs (live)"
 
 
 class PhasorPanel(QWidget):
@@ -84,6 +96,11 @@ class PhasorPanel(QWidget):
     The calibration factor is complex and applied as ``(g + i·s) · factor``;
     "Revert" restores the factor that came with the loaded config (1+0j if
     none).
+
+    Phasor ROIs (lasso / rectangle) are kept as shapes in (G, S) and
+    re-applied to the full-resolution data of every plot, painting the
+    live "Phasor ROIs (live)" Labels layer. "Generate labels" copies it
+    into an independent layer.
 
     Table export: dataset_name, label_id, g, s, photon_count_sum,
     area_pixels - holding every valid point even when the scatter
@@ -109,11 +126,17 @@ class PhasorPanel(QWidget):
         # i.e. what "Revert" goes back to; 1+0j when the config carried none.
         self._loaded_calib_factor: complex = 1.0 + 0j
 
-        # (ys, xs) of each plotted point in per-pixel mode, for ROI painting
-        self._roi_pixel_yx = None
+        # Phasor ROIs: shapes in (G, S), re-applied to every new plot
+        self._rois: list[PhasorRoi] = []
+        self._next_roi_id = 1  # never reused, so ROI colors stay stable
+        # Full-resolution data of the last plot that the ROIs are applied to
+        self._roi_source: dict | None = None
+        self._roi_labels: np.ndarray | None = None
+        self._live_layer = None
+        self._n_generated = 0
 
         self._build_ui()
-        self._roi = PhasorRoiSelector(viewer, self._canvas, self._roi_context)
+        self._roi = PhasorRoiDrawer(self._canvas, self._on_roi_drawn)
         self.state.dataset_changed.connect(self._on_dataset_changed)
         self.state.calib_factor_changed.connect(self._on_state_calib_changed)
         self.viewer.layers.events.inserted.connect(
@@ -143,28 +166,6 @@ class PhasorPanel(QWidget):
         self._stale.setStyleSheet(S.STALE_INACTIVE)
         self._stale.setVisible(False)
         tb.addWidget(self._stale)
-
-        self._roi_btn = QPushButton("⬡ ROI Select")
-        self._roi_btn.setCheckable(True)
-        self._roi_btn.setToolTip(
-            "Toggle interactive lasso ROI selection on the phasor plot"
-        )
-        self._roi_btn.setEnabled(False)  # enabled after first plot
-        self._roi_btn.setVisible(
-            False
-        )  # TODO: re-enable when ROI Select is ready
-        tb.addWidget(self._roi_btn)
-
-        self._roi_done_btn = QPushButton("✓ Done")
-        self._roi_done_btn.setVisible(False)
-        self._roi_done_btn.setStyleSheet(S.BTN_SUCCESS)
-        self._roi_done_btn.setToolTip(
-            "Finish ROI selection, the next selection starts a new Labels layer"
-        )
-        tb.addWidget(self._roi_done_btn)
-
-        self._roi_btn.toggled.connect(self._on_roi_toggled)
-        self._roi_done_btn.clicked.connect(self._on_roi_done)
 
         tb.addSpacing(10)
         # tb.addStretch()
@@ -220,12 +221,6 @@ class PhasorPanel(QWidget):
         mode_row.addWidget(self._per_object_radio)
         mode_row.addWidget(self._per_pixel_radio)
         mode_row.addStretch()
-        self._per_object_radio.toggled.connect(
-            lambda _: self._cancel_roi_if_active()
-        )
-        self._per_pixel_radio.toggled.connect(
-            lambda _: self._cancel_roi_if_active()
-        )
         mode_outer.addLayout(mode_row)
 
         # Row 2 — per-pixel display controls (enabled only in Per Pixel mode)
@@ -410,6 +405,10 @@ class PhasorPanel(QWidget):
         splitter.addWidget(cw)
         cw.setVisible(False)  # revealed on the first successful plot
 
+        self._roi_box = self._build_roi_box()
+        self._roi_box.setVisible(False)  # revealed with the plot
+        splitter.addWidget(self._roi_box)
+
         self._table = QTableWidget(0, 8)
         self._table.setHorizontalHeaderLabels(
             [
@@ -484,6 +483,71 @@ class PhasorPanel(QWidget):
 
         self._update_control_states()
 
+    def _build_roi_box(self) -> QGroupBox:
+        box = QGroupBox("Phasor ROIs")
+        apply_style(box, S.GROUP_PRIMARY)
+        lay = QVBoxLayout(box)
+        lay.setSpacing(3)
+        lay.setContentsMargins(6, 2, 6, 4)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self._roi_draw_btn = QPushButton("Draw ROIs")
+        self._roi_draw_btn.setCheckable(True)
+        self._roi_draw_btn.setEnabled(False)  # enabled after a plot
+        self._roi_draw_btn.setToolTip(
+            "Draw ROIs on the phasor plot with the left mouse button.\n"
+            "Each ROI gets its own id in the live napari Labels layer.\n"
+            "Pan and zoom of the plot are off while drawing."
+        )
+        self._roi_draw_btn.toggled.connect(self._on_roi_draw_toggled)
+        row.addWidget(self._roi_draw_btn)
+
+        self._roi_lasso_radio = QRadioButton("Lasso")
+        self._roi_rect_radio = QRadioButton("Rectangle")
+        self._roi_lasso_radio.setChecked(True)
+        self._roi_lasso_radio.setToolTip("Freehand ROI")
+        self._roi_rect_radio.setToolTip(
+            "Rectangular ROI, drag corner to corner"
+        )
+        shape_group = QButtonGroup(self)
+        shape_group.addButton(self._roi_lasso_radio)
+        shape_group.addButton(self._roi_rect_radio)
+        self._roi_rect_radio.toggled.connect(
+            lambda on: self._roi.set_mode("rect" if on else "lasso")
+        )
+        row.addWidget(self._roi_lasso_radio)
+        row.addWidget(self._roi_rect_radio)
+        row.addStretch()
+
+        self._roi_clear_btn = QPushButton("Clear all")
+        self._roi_clear_btn.setToolTip(
+            "Remove every ROI and empty the live Labels layer"
+        )
+        self._roi_clear_btn.clicked.connect(self._on_roi_clear)
+        row.addWidget(self._roi_clear_btn)
+
+        self._roi_gen_btn = QPushButton("Generate labels")
+        self._roi_gen_btn.setStyleSheet(S.BTN_SUCCESS)
+        self._roi_gen_btn.setToolTip(
+            "Copy the live ROI labels into a new, independent napari Labels "
+            "layer.\nDrawing stops, the ROIs stay and can be edited or "
+            "cleared without changing the new layer."
+        )
+        self._roi_gen_btn.clicked.connect(self._on_roi_generate)
+        row.addWidget(self._roi_gen_btn)
+        lay.addLayout(row)
+
+        self._roi_list = QListWidget()
+        self._roi_list.setMaximumHeight(90)
+        self._roi_list.setToolTip(
+            "ROIs with their label id and number of pixels (or objects) "
+            "inside. ✕ removes one."
+        )
+        lay.addWidget(self._roi_list)
+        self._update_roi_buttons()
+        return box
+
     def _update_control_states(self):
         """Enable/disable controls based on current mode + mask selection."""
         mask_active = self._mask_combo.currentText() != "None"
@@ -553,6 +617,13 @@ class PhasorPanel(QWidget):
         self._final_plot_data = None
         self._export_data = None
         self._plot_area.setVisible(False)  # hide until (re)plotted
+        self._roi_box.setVisible(False)
+        # A new dataset may have another image size, so the ROIs go too
+        self._roi_draw_btn.setChecked(False)
+        self._roi_draw_btn.setEnabled(False)
+        self._roi_source = None
+        self._clear_rois()
+        self._refresh_rois()
         self._zoom.forget()
         self._update_cal_info(ds)
         if not has_phasor:
@@ -607,7 +678,12 @@ class PhasorPanel(QWidget):
         self._mask_combo.clear()
         self._mask_combo.addItem("None")
         for layer in self.viewer.layers:
-            if type(layer).__name__ == "Labels":
+            # The live ROI layer is an output of this panel, not a mask
+            if (
+                type(layer).__name__ == "Labels"
+                and layer is not self._live_layer
+                and layer.name != _LIVE_ROI_LAYER
+            ):
                 self._mask_combo.addItem(layer.name)
         idx = self._mask_combo.findText(cur)
         self._mask_combo.setCurrentIndex(max(0, idx))
@@ -714,6 +790,7 @@ class PhasorPanel(QWidget):
         try:
             self._do_compute(ds)
             self._plot_area.setVisible(True)  # reveal on first/any plot
+            self._roi_box.setVisible(True)
         except Exception as e:
             traceback.print_exc()
             self._status.error(f"Error: {e}")
@@ -892,10 +969,6 @@ class PhasorPanel(QWidget):
             if mask_active and label_2d is not None:
                 valid &= label_2d > 0
 
-            yx_valid = np.argwhere(
-                valid
-            )  # (N, 2) — row, col of every valid pixel
-
             g_pix = phasor_g[valid]
             s_pix = phasor_s[valid]
             pc_pix = (
@@ -941,11 +1014,6 @@ class PhasorPanel(QWidget):
                 pc_pix = pc_pix[idx] if pc_pix is not None else None
                 lt_pix = lt_pix[idx] if lt_pix is not None else None
                 lbl_pix = lbl_pix[idx] if lbl_pix is not None else None
-                yx_plot = yx_valid[idx]
-            else:
-                yx_plot = yx_valid
-
-            self._roi_pixel_yx = (yx_plot[:, 0], yx_plot[:, 1])
 
             g_out = g_pix
             s_out = s_pix
@@ -1013,8 +1081,25 @@ class PhasorPanel(QWidget):
                 "dataset_name": dataset_name,
             }
 
+        # ROIs are tested against the full-resolution data, not the
+        # subsampled scatter
         if per_object:
-            self._roi_pixel_yx = None
+            self._roi_source = {
+                "per_object": True,
+                "g": np.array(g_out, dtype=np.float64).ravel(),
+                "s": np.array(s_out, dtype=np.float64).ravel(),
+                "ids": np.array(labels_out, dtype=np.float64).ravel(),
+                "mask": label_2d if mask_active else None,
+                "shape": shape_2d,
+            }
+        else:
+            self._roi_source = {
+                "per_object": False,
+                "g": phasor_g,
+                "s": phasor_s,
+                "valid": valid,
+                "shape": shape_2d,
+            }
         sync_hz = self._f_rep_hz()
         self._draw_phasor(
             np.array(g_out).ravel(),
@@ -1062,7 +1147,8 @@ class PhasorPanel(QWidget):
         self._stale.setStyleSheet(S.STALE_FRESH)
         self._stale.setToolTip("Plot is up to date.")
         self._stale.setVisible(True)
-        self._roi_btn.setEnabled(True)
+        self._roi_draw_btn.setEnabled(True)
+        self._refresh_rois()
         # Every point is drawn (zoom reaches all of them). Points below zero
         # are reported, since a phasor normally has G and S >= 0.
         n_plot = len(np.array(g_out).ravel())
@@ -1119,6 +1205,7 @@ class PhasorPanel(QWidget):
 
         if len(g) == 0:
             self._finalise_axes(ax)
+            self._roi.attach(ax)
             self._zoom.after_draw()
             self._canvas.draw_idle()
             return
@@ -1260,9 +1347,7 @@ class PhasorPanel(QWidget):
 
         self._finalise_axes(ax)
 
-        # _roi_pixel_yx was set by _do_compute for these same points
-        self._roi.set_points(ax, g, s, self._roi_pixel_yx)
-
+        self._roi.attach(ax)
         self._zoom.after_draw()
         self._canvas.draw_idle()
 
@@ -1544,41 +1629,140 @@ class PhasorPanel(QWidget):
             self._status.error(f"Save error: {e}")
 
     def hideEvent(self, event):
-        """Cancel ROI selection when this panel is hidden (e.g. tab switch)."""
-        self._cancel_roi_if_active()
+        """Stop ROI drawing when this panel is hidden (e.g. tab switch)."""
+        self._roi_draw_btn.setChecked(False)
         super().hideEvent(event)
 
-    def _cancel_roi_if_active(self):
-        if self._roi.active:
-            self._on_roi_done()
-
-    def _on_roi_toggled(self, checked: bool):
-        """Toggle interactive lasso ROI mode on/off."""
-        self._roi_btn.setText(
-            "⬡ ROI Select" if not checked else "● ROI Active"
-        )
-        self._roi_done_btn.setVisible(checked)
+    def _on_roi_draw_toggled(self, checked: bool):
+        """Drawing on: selector bound to the plot, pan and zoom off."""
+        self._roi_draw_btn.setText("Drawing…" if checked else "Draw ROIs")
+        self._zoom.enabled = not checked
+        self._canvas.setToolTip(ROI_DRAW_HINT if checked else ZOOM_HINT)
         if checked:
-            self._roi.start()
+            self._roi.activate(self._ax)
         else:
-            self._roi.stop()
+            self._roi.deactivate()
 
-    def _on_roi_done(self):
-        """Finish the ROI session; the next one starts a new Labels layer."""
-        self._roi_btn.setChecked(False)
-        self._roi_btn.setText("⬡ ROI Select")
-        self._roi_done_btn.setVisible(False)
-        self._roi.finish()
+    def _on_roi_drawn(self, kind: str, vertices: np.ndarray) -> None:
+        self._rois.append(PhasorRoi(self._next_roi_id, kind, vertices))
+        self._next_roi_id += 1
+        self._refresh_rois()
 
-    def _roi_context(self) -> dict:
-        """Panel state the ROI selector reads when a lasso closes."""
-        fd = self._final_plot_data
-        return {
-            "per_object": self._per_object_radio.isChecked(),
-            "object_labels": fd.get("labels") if fd is not None else None,
-            "mask_layer_name": self._mask_combo.currentText(),
-            "dataset": self.state.dataset,
+    def _on_roi_delete(self, roi_id: int) -> None:
+        self._rois = [r for r in self._rois if r.roi_id != roi_id]
+        self._refresh_rois()
+
+    def _on_roi_clear(self) -> None:
+        self._clear_rois()
+        self._refresh_rois()
+
+    def _clear_rois(self) -> None:
+        """Forget every ROI, ids start again at 1."""
+        self._rois = []
+        self._next_roi_id = 1
+        self._roi_labels = None
+        self._roi.draw_outlines(None, [], {})
+        self._roi_list.clear()
+        self._update_roi_buttons()
+
+    def _update_roi_buttons(self) -> None:
+        has = bool(self._rois)
+        self._roi_clear_btn.setEnabled(has)
+        self._roi_gen_btn.setEnabled(has and self._roi_labels is not None)
+
+    def _roi_label_image(self) -> np.ndarray | None:
+        """Label image of the current ROIs on the last plotted data."""
+        src = self._roi_source
+        if src is None:
+            return None
+        if src["per_object"]:
+            return object_label_image(
+                self._rois,
+                src["g"],
+                src["s"],
+                src["ids"],
+                src["mask"],
+                src["shape"],
+            )
+        return roi_label_image(self._rois, src["g"], src["s"], src["valid"])
+
+    def _live_roi_layer(self, data: np.ndarray):
+        """Write *data* to the live ROI layer, (re)creating it if needed."""
+        layer = self._live_layer
+        if layer is not None and layer in self.viewer.layers:
+            if layer.data.shape == data.shape:
+                layer.data = data
+                return layer
+            self.viewer.layers.remove(layer)
+        self._live_layer = self.viewer.add_labels(data, name=_LIVE_ROI_LAYER)
+        return self._live_layer
+
+    def _refresh_rois(self) -> None:
+        """Re-apply the ROIs: live layer, outlines and list."""
+        labels = self._roi_label_image() if self._rois else None
+        self._roi_labels = labels
+        layer = None
+        if labels is not None:
+            layer = self._live_roi_layer(labels)
+        elif self._live_layer is not None:
+            if self._live_layer in self.viewer.layers:
+                self._live_layer.data = np.zeros_like(self._live_layer.data)
+            layer = self._live_layer
+        colors = {
+            r.roi_id: (
+                napari_label_color(layer, r.roi_id)
+                if layer is not None
+                else (1.0, 1.0, 0.0, 1.0)
+            )
+            for r in self._rois
         }
+        self._roi.draw_outlines(self._ax, self._rois, colors)
+        counts = roi_counts(labels, self._rois) if labels is not None else {}
+        self._roi_list.clear()
+        for r in self._rois:
+            self._add_roi_row(r, colors[r.roi_id], counts.get(r.roi_id))
+        self._update_roi_buttons()
+
+    def _add_roi_row(self, roi: PhasorRoi, rgba, count) -> None:
+        row = QWidget()
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(4, 0, 2, 0)
+        lay.setSpacing(6)
+        swatch = QLabel()
+        swatch.setFixedSize(12, 12)
+        r, g, b = (int(round(c * 255)) for c in rgba[:3])
+        swatch.setStyleSheet(
+            f"background-color: rgb({r}, {g}, {b}); border: 1px solid #888;"
+        )
+        lay.addWidget(swatch)
+        n = f"{count:,} px" if count is not None else "-"
+        text = QLabel(f"ROI {roi.roi_id}  ({roi.kind}, {n})")
+        lay.addWidget(text)
+        lay.addStretch()
+        del_btn = QToolButton()
+        del_btn.setText("✕")
+        del_btn.setAutoRaise(True)
+        del_btn.setToolTip(f"Remove ROI {roi.roi_id}")
+        del_btn.clicked.connect(
+            lambda _=False, rid=roi.roi_id: self._on_roi_delete(rid)
+        )
+        lay.addWidget(del_btn)
+        item = QListWidgetItem(self._roi_list)
+        item.setSizeHint(row.sizeHint())
+        self._roi_list.setItemWidget(item, row)
+
+    def _on_roi_generate(self) -> None:
+        """Freeze the live ROI labels into a new, unlinked Labels layer."""
+        if self._roi_labels is None:
+            return
+        self._roi_draw_btn.setChecked(False)
+        self._n_generated += 1
+        name = f"Phasor ROI labels {self._n_generated}"
+        self.viewer.add_labels(self._roi_labels.copy(), name=name)
+        self._status.info(
+            f"'{name}' created from {len(self._rois)} ROI(s). "
+            "Editing the ROIs no longer changes it."
+        )
 
 
 class CalibrationDialog(QDialog):

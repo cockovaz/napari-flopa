@@ -44,6 +44,7 @@ class PlotZoom:
         self._view: tuple | None = None
         self._home: tuple | None = None
         self._pan: tuple | None = None
+        self._enabled = True
         canvas.mpl_connect("scroll_event", self._on_scroll)
         canvas.mpl_connect("button_press_event", self._on_press)
         canvas.mpl_connect("motion_notify_event", self._on_motion)
@@ -52,6 +53,17 @@ class PlotZoom:
     @property
     def zoomed(self) -> bool:
         return self._view is not None
+
+    @property
+    def enabled(self) -> bool:
+        """False turns off wheel zoom, pan and double-click reset."""
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        self._enabled = bool(value)
+        if not self._enabled:
+            self._pan = None
 
     def after_draw(self) -> None:
         """Record the fresh limits as home and re-apply the user's zoom."""
@@ -83,6 +95,8 @@ class PlotZoom:
         self._changed(ax)
 
     def _own(self, event):
+        if not self._enabled:
+            return None
         ax = self._get_ax()
         return ax if ax is not None and event.inaxes is ax else None
 
