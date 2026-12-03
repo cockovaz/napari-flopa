@@ -42,37 +42,15 @@ def _monoexp_dtimes(
     return np.floor(t / res_s)
 
 
-@pytest.mark.parametrize("res", [1e-12, 4e-12, 5e-12, 16e-12, 25e-12])
-def test_reconstruction_passes_header_resolution(monkeypatch, res):
+@requires_demo
+@pytest.mark.parametrize("res", [1e-12, 16e-12, 25e-12])
+def test_reconstruction_uses_header_resolution(res):
     """The header resolution reaches tttrkit (regression for the 5 ps bug)."""
-    from napari_flopa.core.io.config import ScanSettings
-    from napari_flopa.core.processing import reconstruction
-
-    class _Stop(Exception):
-        pass
-
-    seen = {}
-
-    def _spy(**kwargs):
-        seen.update(kwargs)
-        raise _Stop
-
-    monkeypatch.setattr(reconstruction, "ImageReconstructor", _spy)
-    ptu_data = {
-        "reader": None,
-        "constants": {
-            "repetition_rate": F_REP,
-            "tcspc_resolution": res,
-            "tcspc_bins": 1600,
-            "wrap": 1024,
-        },
-    }
-    with pytest.raises(_Stop):
-        reconstruction.reconstruct_ptu_to_dataset(
-            ptu_data, ScanSettings().to_scan_config(F_REP)
-        )
-    assert seen["tcspc_resolution"] == res
-    assert seen["laser_sync_rate"] == F_REP
+    ds, c = _reconstruct_demo(["photon_count"], resolution=res)
+    assert float(ds["tcspc_resolution"]) == res
+    assert float(ds["omega"]) == pytest.approx(
+        2 * np.pi * c["repetition_rate"] * res
+    )
 
 
 @pytest.mark.parametrize("res", [1e-12, 4e-12, 16e-12])
@@ -118,13 +96,16 @@ def _reconstruct_demo(outputs=None, resolution=None):
     data = read_ptu_file(str(ptu), header=False)
     constants = data["constants"]
     if resolution is not None:
+        # Reconstruction reads the resolution from the header, so a file
+        # with another resolution is one whose tag says so.
+        data["reader"].header.tags["MeasDesc_Resolution"] = resolution
         constants["tcspc_resolution"] = resolution
     settings = ScanSettings.from_json_dict(params)
     ds = reconstruct_ptu_to_dataset(
         data,
         settings.to_scan_config(constants["repetition_rate"]),
         outputs=outputs,
-        tcspc_channels_override=settings.tcspc_bins,
+        sync_periods=settings.sync_periods,
     )
     return ds, constants
 

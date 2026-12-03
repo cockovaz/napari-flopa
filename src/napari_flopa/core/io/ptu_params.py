@@ -13,10 +13,10 @@ class TagParam:
     transform: Callable[[Any], Any] = lambda v: v  # applied to the raw tag
 
 
+#: Optional header values. The repetition rate and the TCSPC resolution are
+#: not among them: they are required, and read through tttrkit's Header,
+#: which raises when the file lacks them (see loader.read_ptu_file).
 TAG_PARAMS: list[TagParam] = [
-    TagParam("repetition_rate", "TTResult_SyncRate", 40e6),
-    TagParam("tcspc_resolution", "MeasDesc_Resolution", 1e-9),
-    TagParam("wrap", "TTResultFormat_WrapAround", 1024, int),
     TagParam("pixels_x", "ImgHdr_PixX", None, int),
     TagParam("pixels_y", "ImgHdr_PixY", None, int),
     TagParam("frames", "ImgHdr_NumberOfFrames", None, int),

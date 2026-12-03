@@ -1,13 +1,13 @@
 {
   "ptu_filename": "demo_f3_ch1_accu1_px500.ptu",
   "scan": {
-    "frames": 3,
+    "frames": 1,
     "lines": 500,
     "pixels": 500,
     "sequences": 1,
     "accumulations": [1],
     "max_detector": 2,
-    "tcspc_bins": 4096,
+    "sync_periods": 1.05,
     "bidirectional": false
   },
   "calibration": {

@@ -23,10 +23,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from tttrkit.ptuio.utils import (
-    _format_marker_suggestions,
-    get_marker_numbers,
-)
+from tttrkit.ptuio import analyze_markers, format_marker_analysis
 
 from napari_flopa.core import provenance
 from napari_flopa.core.demo import load_demo
@@ -35,6 +32,7 @@ from napari_flopa.core.io.config import (
     SCAN_DEFAULTS,
     US,
     ScanSettings,
+    legacy_notes,
     load_config,
     save_config,
 )
@@ -42,12 +40,6 @@ from napari_flopa.core.io.loader import (
     format_ptu_header,
     read_ptu_file,
 )
-
-# from napari_flopa.core.io.markers import (
-#     _format_marker_suggestions,
-#     analyze_marker_distribution,
-#     get_markers,
-# )
 from napari_flopa.core.logger import ProgressLogger
 from napari_flopa.core.processing.reconstruction import (
     DEFAULT_CHUNK_SIZE,
@@ -349,14 +341,20 @@ class PtuPanel(QWidget):
         self.frames_spin.setValue(SCAN_DEFAULTS.frames)
         form.addRow("Frames:", _spin_row("frames", self.frames_spin))
 
-        self.tcspc_bins_spin = QSpinBox()
-        self.tcspc_bins_spin.setRange(1, 65536)
-        self.tcspc_bins_spin.setValue(4096)
-        self.tcspc_bins_spin.setToolTip(
-            "Number of TCSPC time bins per laser period to reconstruct"
+        self.sync_periods_spin = QDoubleSpinBox()
+        self.sync_periods_spin.setRange(0.01, 1000.0)
+        self.sync_periods_spin.setDecimals(2)
+        self.sync_periods_spin.setSingleStep(0.05)
+        self.sync_periods_spin.setValue(SCAN_DEFAULTS.sync_periods)
+        self.sync_periods_spin.setToolTip(
+            "Laser (sync) periods covered by the TCSPC histogram; photons "
+            "with a later TCSPC channel are discarded.\n"
+            f"{SCAN_DEFAULTS.sync_periods} keeps photons slightly past one "
+            "period. With a sync divider d, use d plus a margin.\n"
+            "The header summary shows how many TCSPC channels one period has."
         )
         form.addRow(
-            "TCSPC Bins:", _spin_row("tcspc_bins", self.tcspc_bins_spin)
+            "Sync periods:", _spin_row("sync_periods", self.sync_periods_spin)
         )
 
         self.max_detector_spin = QSpinBox()
@@ -442,7 +440,8 @@ class PtuPanel(QWidget):
         self.line_duration_spin.setSpecialValueText("auto")
         self.line_duration_spin.setToolTip(
             "How long one scan line lasts. 'auto' = measured from "
-            "the markers during reconstruction."
+            "the markers of the first frame (start to stop marker; a guess "
+            "when the file has no stop markers)."
         )
         duration_row.addWidget(self.line_duration_spin)
         duration_row.addWidget(self._make_dot("line_duration"))
@@ -591,7 +590,7 @@ class PtuPanel(QWidget):
         Shared by the Read PTU button, the Load Demo button and a .ptu
         dropped on the canvas. Without *config* the geometry comes from the
         file's own header tags; with one it comes from that config instead,
-        and the header only supplies the TCSPC bin count.
+        and the header only supplies what the config lacks.
         """
         path = Path(path)
         try:
@@ -624,19 +623,13 @@ class PtuPanel(QWidget):
             else:
                 self._apply_config(config, source=provenance.USER)
 
-            # The file wins over any config for the TCSPC bin count.
-            self._autofill = True
-            self.tcspc_bins_spin.setValue(constants.get("tcspc_bins", 4096))
-            self._set_param_source(
-                "tcspc_bins", csrc.get("tcspc_bins", provenance.DEFAULT)
-            )
-            self._autofill = False
-
             self.header_group.setVisible(True)
             self.config_group.setVisible(True)
             self.recon_group.setVisible(True)
             self.info_group.setVisible(True)
             self.log_text.clear()
+            for note in legacy_notes(config or {}):
+                self._log(note)
             self.state.notify_file_loaded()
         except Exception as e:
             self._autofill = False
@@ -702,19 +695,15 @@ class PtuPanel(QWidget):
         self._log_line("Analyzing markers...")
         QApplication.processEvents()
         try:
-            marker_stats = get_marker_numbers(
+            settings = self.current_settings()
+            marker_stats = analyze_markers(
                 self.ptu_data["reader"],
-                self.ptu_data["constants"]["wrap"],
                 verbose=False,
+                frame_start_marker_channel=settings.frame_start_marker,
+                line_start_marker_channel=settings.line_start_marker,
+                line_stop_marker_channel=settings.line_stop_marker,
             )
-            # dist = get_markers(self.ptu_data["reader"], chunk_limit=20)
-            # if "error" in dist:
-            #     self._log_line(dist["error"])
-            #     self._log_commit()
-            #     return
-            # analysis = analyze_marker_distribution(dist)
-            # text = _format_marker_suggestions(analysis)
-            text = _format_marker_suggestions(marker_stats)
+            text = format_marker_analysis(marker_stats)
             self._log_line(text)
             self._log_commit()
 
@@ -987,7 +976,7 @@ class PtuPanel(QWidget):
             line_stop_marker_delay=self.line_stop_delay_spin.value() * US,
             # auto (0) leaves it for tttrkit to measure per file.
             line_duration=(self.line_duration_spin.value() * MS) or None,
-            tcspc_bins=self.tcspc_bins_spin.value(),
+            sync_periods=self.sync_periods_spin.value(),
             # Written to the config only while the Phasor calibration is on.
             calib_factor=(
                 _fmt_factor(self.state.calib_factor)
@@ -1025,8 +1014,8 @@ class PtuPanel(QWidget):
         A key present in the config is applied and its dot set to *source*.
         A missing key falls back to the header value when the loaded file has
         one (lines, pixels, frames), otherwise to ``SCAN_DEFAULTS``, with the
-        matching dot. The TCSPC bin count always comes from the file, and any
-        ``ptu_filename`` is ignored (loading a file is the caller's job).
+        matching dot. Any ``ptu_filename`` is ignored (loading a file is the
+        caller's job).
         """
         scan = cfg.get("scan", {})
         d = SCAN_DEFAULTS
@@ -1085,9 +1074,9 @@ class PtuPanel(QWidget):
             self.line_duration_spin.setValue(
                 float(_pick("line_duration", 0.0) or 0.0) / MS
             )
-            if "tcspc_bins" in scan:
-                self.tcspc_bins_spin.setValue(int(scan["tcspc_bins"]))
-                sources["tcspc_bins"] = source
+            self.sync_periods_spin.setValue(
+                float(_pick("sync_periods", d.sync_periods))
+            )
 
             factor = (cfg.get("calibration") or {}).get("factor")
             self._cfg_calib_factor = complex(factor) if factor else None
@@ -1120,11 +1109,14 @@ class PtuPanel(QWidget):
         """
         path = Path(path)
         try:
-            self._apply_config(load_config(path), source=provenance.USER)
+            config = load_config(path)
+            self._apply_config(config, source=provenance.USER)
         except Exception as e:
             QMessageBox.critical(self, "Load error", str(e))
             return
         self._log(f"Loaded config: {path.name}")
+        for note in legacy_notes(config):
+            self._log(note)
 
     def _refresh_roi_mask_layers(self):
         cur = self._roi_mask_combo.currentText()
@@ -1223,7 +1215,7 @@ class PtuPanel(QWidget):
             self.ptu_data["constants"]["repetition_rate"]
         )
         outputs = self._get_outputs()
-        tcspc_override = self.tcspc_bins_spin.value()
+        sync_periods = self.sync_periods_spin.value()
         chunk_size = self.chunk_size_spin.value()
         ptu_data = self.ptu_data
         logger = ProgressLogger(mode="collect")
@@ -1234,7 +1226,7 @@ class PtuPanel(QWidget):
                 ptu_data=ptu_data,
                 scan_config=scan_config,
                 outputs=outputs,
-                tcspc_channels_override=tcspc_override,
+                sync_periods=sync_periods,
                 logger=logger,
                 progress_callback=emit_progress,
                 chunk_size=chunk_size,
@@ -1266,7 +1258,6 @@ class PtuPanel(QWidget):
     @Slot(object)
     def _on_reconstruction_result(self, ds, scan_settings: ScanSettings):
         constants = self.ptu_data["constants"].copy() if self.ptu_data else {}
-        constants["tcspc_bins"] = self.tcspc_bins_spin.value()
         ds.attrs["instrument_params"] = constants
         ds.attrs["scan_config"] = scan_settings.to_json_dict()["scan"]
         if self.ptu_filepath:
@@ -1282,6 +1273,8 @@ class PtuPanel(QWidget):
                 f"Line duration: {line_s / MS:.4f} ms "
                 f"({ds.attrs.get('line_duration_source', 'measured')})"
             )
+        for message in ds.attrs.get("reconstruction_warnings", []):
+            self._log(f"Warning: {message}")
         if self._cfg_calib_factor is not None:
             self.state.set_calib_factor(self._cfg_calib_factor)
             self._log(f"Calibration factor: {self._cfg_calib_factor}")

@@ -3,12 +3,13 @@ from qtpy.QtCore import Qt, Signal
 from qtpy.QtGui import QColor, QPainter, QPen
 from qtpy.QtWidgets import QWidget
 
+from napari_flopa.core.processing.trace import MARKER_TIME_VARS
 from napari_flopa.ui.style import MPL, C
 
 _MARKER_STYLE = {
-    "line_start": ("line_start_times", MPL.MARKER_LINE_START),
-    "line_stop": ("line_stop_times", MPL.MARKER_LINE_STOP),
-    "frame_start": ("frame_start_times", MPL.MARKER_FRAME),
+    "line_start": (MARKER_TIME_VARS["line_start"], MPL.MARKER_LINE_START),
+    "line_stop": (MARKER_TIME_VARS["line_stop"], MPL.MARKER_LINE_STOP),
+    "frame_start": (MARKER_TIME_VARS["frame_start"], MPL.MARKER_FRAME),
 }
 
 _PLOT_MARGINS = (74, 26, 25, 40)  # left, top, right, bottom
