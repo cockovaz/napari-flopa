@@ -15,7 +15,6 @@ from qtpy.QtWidgets import (
 
 from napari_flopa.core.io.config import US
 from napari_flopa.core.processing.alignment import (
-    fit_failed,
     optimize_shift,
     prealign,
     segment_profiles,
@@ -408,7 +407,8 @@ class AlignmentWizard(QDialog):
                 "correlation",
             )
         ]
-        converged = not fit_failed(result)
+        converged = bool(result["fit_converged"].item())
+        fit_used = bool(result["fit_used"].item())
         if converged:
             series.append(
                 (
@@ -434,11 +434,24 @@ class AlignmentWizard(QDialog):
             self._stop_spin.setValue(self._stop_spin.value() + best_us)
 
         self._tabs.setCurrentWidget(self._correlation_plot)
-        note = "" if converged else " (fit did not converge)"
-        self._status.info(
+        if fit_used:
+            note = ""
+        elif converged:
+            note = " (highest score: the fit has no peak inside the range)"
+        else:
+            note = " (highest score: the fit did not converge)"
+        message = (
             f"Shift {best_us:+.3f} µs applied; stop delay is now "
             f"{self._stop_spin.value():.3f} µs{note}."
         )
+        if bool(result["peak_at_edge"].item()):
+            self._status.warn(
+                f"{message} The highest score is at the edge of "
+                f"±{self._max_shift_spin.value():g} µs: the best shift may "
+                "lie beyond it. Optimize again, or increase Max shift."
+            )
+        else:
+            self._status.info(message)
 
     @Slot(object)
     def _on_profiles_result(self, result):

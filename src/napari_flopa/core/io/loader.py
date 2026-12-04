@@ -1,6 +1,5 @@
 import numpy as np
-from tttrkit.ptuio.reader import TTTRReader
-from tttrkit.ptuio.utils import estimate_tcspc_bins
+from tttrkit.ptuio import TTTRReader
 
 from napari_flopa.core import provenance
 from napari_flopa.core.io.ptu_params import TAG_PARAMS
@@ -40,10 +39,8 @@ def format_ptu_header(
     lines += [
         "--- Key Parameters ---",
         f"Repetition Rate:   {constants['repetition_rate']:.2e} Hz{_tag('repetition_rate')}",
-        f"TCSPC Resolution:  {constants['tcspc_resolution_ns']:.2e}{_tag('tcspc_resolution')}",
-        f"Resolution Unit:   {constants['resolution_unit']}",
-        f"TCSPC Bins:        {constants['tcspc_bins']}{_tag('tcspc_bins')}",
-        f"Wrap Around:       {constants['wrap']}{_tag('wrap')}",
+        f"TCSPC Resolution:  {constants['tcspc_resolution_ns']:.2e} ns{_tag('tcspc_resolution')}",
+        f"Sync Period:       {constants['sync_period_channels']:.0f} channels{_tag('sync_period_channels')}",
         f"Omega:             {constants['omega']:.4e} rad/channel{_tag('omega')}",
         "",
         "--- Image Header ---",
@@ -74,6 +71,10 @@ def read_ptu_file(
     Returns:
         dict with keys: 'reader', 'header', 'constants', 'constants_source'
         (the {name: provenance} map for the constants; see ptu_params.py).
+
+    Raises:
+        ValueError: If the file's records cannot be decoded (not T3), or its
+            header lacks the repetition rate or the TCSPC resolution.
     """
     if logger is None:
         logger = ProgressLogger(mode="print")
@@ -82,8 +83,22 @@ def read_ptu_file(
     reader = TTTRReader(path)
     header_tags = reader.header.tags
 
-    # Read every declared tag param → value + provenance (see ptu_params.py).
-    constants, constants_source = {}, {}
+    # Required: reconstruction, phasor and lifetimes all rest on them.
+    try:
+        repetition_rate = reader.header.sync_rate
+        tcspc_resolution = reader.header.tcspc_resolution
+    except ValueError as e:
+        raise ValueError(
+            f"{e}.\nThe laser repetition rate (TTResult_SyncRate) and the "
+            "TCSPC resolution (MeasDesc_Resolution) must be in the header."
+        ) from e
+    constants = {
+        "repetition_rate": repetition_rate,
+        "tcspc_resolution": tcspc_resolution,
+    }
+    constants_source = dict.fromkeys(constants, provenance.METADATA)
+
+    # Optional tag params → value + provenance (see ptu_params.py).
     for p in TAG_PARAMS:
         present = p.tag in header_tags
         constants[p.name] = (
@@ -93,34 +108,20 @@ def read_ptu_file(
             provenance.METADATA if present else provenance.DEFAULT
         )
 
-    # Derived constants, computed from the tag params above.
-    rep_src = constants_source["repetition_rate"]
-    res_src = constants_source["tcspc_resolution"]
-    tcspc_resolution = constants["tcspc_resolution"]
-
-    # MeasDesc_Resolution is always in seconds when present (PTU has no unit)
-    # the unit is 'ns' when the resolution came from the file, else 'ch'
-    constants["tcspc_resolution_ns"] = tcspc_resolution * 1e9
-    constants_source["tcspc_resolution_ns"] = res_src
-    constants["resolution_unit"] = (
-        "ns" if res_src == provenance.METADATA else "ch"
-    )
-    constants_source["resolution_unit"] = res_src
-
-    # omega 'metadata' only when BOTH inputs came from the header.
-    constants["omega"] = (
-        2 * np.pi * constants["repetition_rate"] * tcspc_resolution
-    )
-    constants_source["omega"] = (
-        provenance.METADATA
-        if rep_src == provenance.METADATA and res_src == provenance.METADATA
-        else provenance.DEFAULT
-    )
-
-    # buffer = spare channels, user can still override
-    # the final count via the "TCSPC Bins" field (tcspc_channels_override)
-    constants["tcspc_bins"] = estimate_tcspc_bins(header_tags, buffer=10)
-    constants_source["tcspc_bins"] = provenance.ESTIMATED
+    # Derived constants, all from the two required ones.
+    derived = {
+        # MeasDesc_Resolution is in seconds
+        "tcspc_resolution_ns": tcspc_resolution * 1e9,
+        # Lifetimes are in ns; "ch" (channels) was used when the header
+        # lacked the resolution, which no longer loads.
+        "resolution_unit": "ns",
+        "omega": 2 * np.pi * repetition_rate * tcspc_resolution,
+        # TCSPC channels in one laser period ('Sync periods' sets the
+        # histogram length in these)
+        "sync_period_channels": 1 / (repetition_rate * tcspc_resolution),
+    }
+    constants.update(derived)
+    constants_source.update(dict.fromkeys(derived, provenance.METADATA))
 
     summary_text = format_ptu_header(
         header_tags,

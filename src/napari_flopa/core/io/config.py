@@ -4,7 +4,7 @@ from os import PathLike
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from tttrkit.ptuio.reconstructor import ScanConfig
+    from tttrkit.ptuio import ScanConfig
 
 #: Marker delays and the line duration are stored in seconds — tttrkit takes
 #: them as sync counts. The UI enters delays in µs and durations in ms.
@@ -12,6 +12,8 @@ US = 1e-6
 MS = 1e-3
 
 DEFAULT_LASER_DUTY = 0.6
+#: Laser (sync) periods covered by the TCSPC histogram — tttrkit's default.
+DEFAULT_SYNC_PERIODS = 1.05
 
 
 @dataclass
@@ -19,16 +21,19 @@ class ScanSettings:
     """Everything needed to reconstruct a file, in the plugin's own vocabulary.
 
     Holds the values tttrkit's ``ScanConfig`` takes, plus the plugin's own
-    (TCSPC bins, calibration factor, source filename). The field defaults are
-    the fallback for any key a config lacks (see ``SCAN_DEFAULTS``).
+    (sync periods, calibration factor, source filename). The field defaults
+    are the fallback for any key a config lacks (see ``SCAN_DEFAULTS``).
     Everything else is derived from it:
 
         widgets ─► ScanSettings ─┬─► to_scan_config()  → tttrkit ScanConfig
                                  ├─► to_json_dict()    → the .json config file
                                  └─► ds.attrs["scan_config"]
 
-    tttrkit's own ``ScanConfig.to_dict()`` is not used for serialisation: it
-    renames the marker keys and drops ``max_detector`` and both marker delays.
+    Times are stored in seconds, so one config fits files of any repetition
+    rate; ``to_scan_config`` converts them to tttrkit's sync counts. The
+    plugin's key names predate tttrkit 0.2 and are kept so older configs
+    still load (``max_detector`` is ``max_detector_channels`` there,
+    ``laser_duty`` is ``scan_duty``).
 
     JSON schema (every key optional when reading)::
 
@@ -37,7 +42,7 @@ class ScanSettings:
           "scan": {
             "frames", "lines", "pixels", "sequences",
             "accumulations": [1, 3, ...],   # one int per sequence
-            "max_detector", "tcspc_bins",
+            "max_detector", "sync_periods",
             "bidirectional", "harmonic_scan",
             "laser_duty",                   # only with harmonic_scan
             "line_start_marker_delay",      # with bidirectional, or when not 0
@@ -47,6 +52,9 @@ class ScanSettings:
           },
           "calibration": {"factor": "0.95-0.05j"}   # omitted when 1+0j
         }
+
+    Configs written before sync periods may hold ``tcspc_bins`` instead; it
+    is ignored (see :data:`LEGACY_KEYS`).
     """
 
     frames: int = 1
@@ -69,7 +77,8 @@ class ScanSettings:
     line_stop_marker: int = 2
 
     # Plugin extras, not part of tttrkit's ScanConfig.
-    tcspc_bins: int | None = None
+    #: Passed to the reconstruction itself (ImageReconstructor).
+    sync_periods: float = DEFAULT_SYNC_PERIODS
     calib_factor: str = "1+0j"
     ptu_filename: str | None = None
 
@@ -90,7 +99,7 @@ class ScanSettings:
         marker delays as sync counts, so the stored seconds are scaled here.
         """
         # Imported lazily so save/load stay usable without tttrkit installed.
-        from tttrkit.ptuio.reconstructor import ScanConfig
+        from tttrkit.ptuio import ScanConfig
 
         start_delay, stop_delay = self.effective_marker_delays
         return ScanConfig(
@@ -98,10 +107,11 @@ class ScanSettings:
             lines=self.lines,
             pixels=self.pixels,
             line_accumulations=tuple(self.accumulations) or (1,),
-            max_detector=self.max_detector,
+            max_detector_channels=self.max_detector,
             bidirectional=self.bidirectional,
             harmonic_scan=self.harmonic_scan,
-            laser_duty=self.laser_duty,
+            # Only used, and validated, with harmonic_scan
+            scan_duty=self.laser_duty if self.harmonic_scan else None,
             line_start_marker_delay=seconds_to_nsync(start_delay, sync_rate),
             line_stop_marker_delay=seconds_to_nsync(stop_delay, sync_rate),
             line_duration=(
@@ -125,6 +135,7 @@ class ScanSettings:
                 "sequences": self.sequences,
                 "accumulations": [int(a) for a in self.accumulations],
                 "max_detector": int(self.max_detector),
+                "sync_periods": float(self.sync_periods),
                 "bidirectional": bool(self.bidirectional),
                 "harmonic_scan": bool(self.harmonic_scan),
                 "frame_start_marker": int(self.frame_start_marker),
@@ -141,8 +152,6 @@ class ScanSettings:
             scan["line_stop_marker_delay"] = float(stop_delay)
         if _parse_factor(self.calib_factor) != 1:
             cfg["calibration"] = {"factor": str(self.calib_factor)}
-        if self.tcspc_bins is not None:
-            cfg["scan"]["tcspc_bins"] = int(self.tcspc_bins)
         if self.line_duration is not None:
             cfg["scan"]["line_duration"] = float(self.line_duration)
         if self.ptu_filename:
@@ -180,7 +189,7 @@ class ScanSettings:
             "frame_start_marker": int,
             "line_start_marker": int,
             "line_stop_marker": int,
-            "tcspc_bins": int,
+            "sync_periods": float,
         }
         for name, cast in simple.items():
             if scan.get(name) is not None:
@@ -206,6 +215,26 @@ class ScanSettings:
 
 #: Fallback for every scan setting a config or the UI does not provide.
 SCAN_DEFAULTS = ScanSettings()
+
+#: Keys older configs may hold that are no longer used, and why — the
+#: panels report them when such a config is loaded.
+LEGACY_KEYS = {
+    "tcspc_bins": (
+        "TCSPC bins are no longer set directly: the histogram covers "
+        "'Sync periods' laser periods (default "
+        f"{DEFAULT_SYNC_PERIODS})."
+    ),
+}
+
+
+def legacy_notes(cfg: dict) -> list[str]:
+    """Messages for the no longer used keys in *cfg*'s ``scan`` section."""
+    scan = cfg.get("scan") or {}
+    return [
+        f"'{key}' ignored: {why}"
+        for key, why in LEGACY_KEYS.items()
+        if key in scan
+    ]
 
 
 def _parse_factor(text: str) -> complex:

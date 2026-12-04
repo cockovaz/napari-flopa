@@ -2,7 +2,7 @@
 METADATA = "metadata"  # read from the .ptu file header
 DEFAULT = "default"  # fallback, the header did not provide it
 USER = "user"  # set or overridden by the user
-ESTIMATED = "estimated"  # computed (e.g. tcspc_bins), not read from the file
+ESTIMATED = "estimated"  # computed from the data, not read from the file
 
 LETTER = {METADATA: "M", DEFAULT: "D", USER: "U", ESTIMATED: "E"}
 

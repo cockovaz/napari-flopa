@@ -13,7 +13,10 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from napari_flopa.core.processing.trace import reconstruct_trace
+from napari_flopa.core.processing.trace import (
+    MARKER_TIME_VARS,
+    reconstruct_trace,
+)
 from napari_flopa.ui.state import FlopaState
 from napari_flopa.ui.style import S, apply_style
 from napari_flopa.ui.utils.threading import Worker
@@ -81,11 +84,7 @@ def range_statistics(dataset, start: float, stop: float) -> dict:
                     & (dataset[var].values < stop)
                 ).sum()
             )
-            for name, var in (
-                ("line_start", "line_start_times"),
-                ("line_stop", "line_stop_times"),
-                ("frame_start", "frame_start_times"),
-            )
+            for name, var in MARKER_TIME_VARS.items()
             if var in dataset.data_vars
         },
         "channels": [
@@ -360,6 +359,14 @@ class TracePanel(QWidget):
             bin_width_s=self._bin_spin.value() / 1_000.0,
             chunk_size=runtime.get("chunk_size") or None,
         )
+        # The marker inputs of the File tab's scan config, if it has them.
+        scan = (self.state.file_config() or {}).get("scan", {})
+        for key in (
+            "frame_start_marker",
+            "line_start_marker",
+            "line_stop_marker",
+        ):
+            params[key] = scan.get(key)
         params = {k: v for k, v in params.items() if v is not None}
 
         self._running = True

@@ -34,12 +34,12 @@ from qtpy.QtWidgets import (
 )
 from tttrkit.analysis.phasor import average_phasor
 
-from napari_flopa.core import provenance
 from napari_flopa.core.io.config import (
     MS,
     SCAN_DEFAULTS,
     US,
     ScanSettings,
+    legacy_notes,
     load_config,
     save_config,
 )
@@ -694,17 +694,17 @@ class _BatchWorker(QObject):
         outputs = _needed_outputs(p)
 
         ptu_data = read_ptu_file(str(ptu_path))
-        self._warn_header_defaults(ptu_path, ptu_data)
         # Marker delays convert to sync counts, so each file is configured
         # with its own repetition rate rather than one rate for the batch.
-        scan_config = p["scan_settings"].to_scan_config(
+        settings = p["scan_settings"]
+        scan_config = settings.to_scan_config(
             ptu_data["constants"]["repetition_rate"]
         )
         ds = reconstruct_ptu_to_dataset(
             ptu_data,
             scan_config,
             outputs=outputs,
-            tcspc_channels_override=p.get("tcspc_bins"),
+            sync_periods=settings.sync_periods,
             chunk_size=p.get("chunk_size") or DEFAULT_CHUNK_SIZE,
         )
         line_s = ds.attrs.get("line_duration_s")
@@ -715,9 +715,9 @@ class _BatchWorker(QObject):
                     f"({ds.attrs.get('line_duration_source', 'measured')})"
                 )
             )
+        for message in ds.attrs.get("reconstruction_warnings", []):
+            self.log.emit(S.LOG_ERR.format(f"  ! {ptu_path.name}: {message}"))
         constants = dict(ptu_data.get("constants") or {})
-        if p.get("tcspc_bins"):
-            constants["tcspc_bins"] = p["tcspc_bins"]
         ds.attrs["instrument_params"] = constants
         ds.attrs["scan_config"] = p.get("scan_config_dict") or {}
         ds.attrs["source_filename"] = ptu_path.name
@@ -794,31 +794,6 @@ class _BatchWorker(QObject):
             )
 
         return phasor_file_rows, decay_time, decay_cols
-
-    def _warn_header_defaults(self, ptu_path: Path, ptu_data: dict) -> None:
-        """Log constants the header lacked, which fell back to a default.
-
-        The file is still processed, but its phasor and lifetime rest on a
-        guessed value, so the log should say so.
-        """
-        src = ptu_data.get("constants_source", {})
-        c = ptu_data["constants"]
-        if src.get("tcspc_resolution") == provenance.DEFAULT:
-            self.log.emit(
-                S.LOG_ERR.format(
-                    f"  ! {ptu_path.name}: TCSPC resolution not in header, "
-                    f"default {c['tcspc_resolution'] * 1e9:g} ns used "
-                    "(phasor/lifetime unreliable)"
-                )
-            )
-        if src.get("repetition_rate") == provenance.DEFAULT:
-            self.log.emit(
-                S.LOG_ERR.format(
-                    f"  ! {ptu_path.name}: repetition rate not in header, "
-                    f"default {c['repetition_rate'] / 1e6:g} MHz used "
-                    "(phasor/lifetime unreliable)"
-                )
-            )
 
     # image export
     def _export_images(
@@ -1435,11 +1410,15 @@ class BatchPanel(QWidget):
             cg.addWidget(QLabel(lbl), 1, col * 2)
             cg.addWidget(w, 1, col * 2 + 1)
 
-        self._c_tcspc = _le_int(1000)
-        # self._c_tcspc.setValidator(QIntValidator(1, 1_048_576))
-        self._c_tcspc.setToolTip(
-            "TCSPC bins (histogram channels). Overrides the value read from "
-            "each file's header."
+        self._c_sync_periods = QLineEdit(str(SCAN_DEFAULTS.sync_periods))
+        self._c_sync_periods.setValidator(QDoubleValidator(0.01, 1000.0, 3))
+        self._c_sync_periods.setToolTip(
+            "Laser (sync) periods covered by the TCSPC histogram; photons "
+            "with a later TCSPC channel are discarded.\n"
+            f"{SCAN_DEFAULTS.sync_periods} keeps photons slightly past one "
+            "period. With a sync divider d, use d plus a margin.\n"
+            "The number of channels follows from each file's repetition "
+            "rate and TCSPC resolution."
         )
 
         # Marker delays apply to every scan, so they stay enabled and sit
@@ -1508,8 +1487,8 @@ class BatchPanel(QWidget):
             "larger = fewer iterations.\n"
         )
 
-        cg.addWidget(QLabel("TCSPC bins:"), 2, 0)
-        cg.addWidget(self._c_tcspc, 2, 1)
+        cg.addWidget(QLabel("Sync periods:"), 2, 0)
+        cg.addWidget(self._c_sync_periods, 2, 1)
         cg.addWidget(QLabel("Calibration:"), 2, 2)
         cg.addWidget(self._cal_factor, 2, 3, 1, 3)
 
@@ -1788,7 +1767,7 @@ class BatchPanel(QWidget):
                 _num(self._c_line_stop_delay, float, 0.0) * US
             ),
             line_duration=line_ms * MS if line_ms > 0 else None,
-            tcspc_bins=_num(self._c_tcspc, int, 4096),
+            sync_periods=_num(self._c_sync_periods, float, d.sync_periods),
             calib_factor=self._cal_factor.text().strip() or "1+0j",
         )
 
@@ -1804,8 +1783,7 @@ class BatchPanel(QWidget):
     def _apply_dict(self, cfg: dict, *, with_calibration: bool = True):
         """Push a config dict back into the UI.
 
-        Keys the config lacks fall back to ``SCAN_DEFAULTS`` (the TCSPC bin
-        count, which comes from the files, is kept). Reads the core schema
+        Keys the config lacks fall back to ``SCAN_DEFAULTS``. Reads the core schema
         (``accumulations``: list of ints, one per sequence) and still accepts
         the legacy batch-only ``accum_per_seq`` string. Without
         *with_calibration* the factor field is left alone.
@@ -1824,8 +1802,9 @@ class BatchPanel(QWidget):
             ("max_detector", self._c_maxdet),
         ):
             edit.setText(str(int(_get(key, getattr(d, key)))))
-        if s.get("tcspc_bins"):
-            self._c_tcspc.setText(str(int(s["tcspc_bins"])))
+        self._c_sync_periods.setText(
+            str(float(_get("sync_periods", d.sync_periods)))
+        )
 
         accum = s.get("accumulations", s.get("accum_per_seq"))
         seqs = s.get("sequences")
@@ -1867,8 +1846,11 @@ class BatchPanel(QWidget):
         if not path:
             return
         try:
-            self._apply_dict(load_config(path))
+            config = load_config(path)
+            self._apply_dict(config)
             self._log_line(f"Loaded: {Path(path).name}")
+            for note in legacy_notes(config):
+                self._log_line(note)
         except Exception as e:
             self._log_line(f"Load error: {e}", error=True)
 
@@ -1927,7 +1909,6 @@ class BatchPanel(QWidget):
             recursive=self._recursive_chk.isChecked(),
             scan_settings=settings,
             scan_config_dict=settings.to_json_dict()["scan"],
-            tcspc_bins=int(self._c_tcspc.text() or 0) or None,
             chunk_size=self._c_chunk.value(),
             cal_real=cal.real,
             cal_imag=cal.imag,
@@ -2015,7 +1996,6 @@ class BatchPanel(QWidget):
 
         tags = ptu_data["header"]
         constants = ptu_data["constants"]
-        csrc = ptu_data.get("constants_source", {})
         applied: list[str] = []
 
         px_x = tags.get("ImgHdr_PixX")
@@ -2031,16 +2011,12 @@ class BatchPanel(QWidget):
             self._c_frames.setText(str(int(n_frames)))
             applied.append(f"frames={int(n_frames)}")
 
-        bins = constants.get("tcspc_bins")
-        if bins:
-            self._c_tcspc.setText(str(int(bins)))
-            applied.append(
-                f"tcspc_bins={int(bins)} "
-                f"({csrc.get('tcspc_bins', 'default')})"
-            )
         rep = constants.get("repetition_rate")
         if rep:
             applied.append(f"rep. rate={float(rep) / 1e6:.6g} MHz (header)")
+        period = constants.get("sync_period_channels")
+        if period:
+            applied.append(f"sync period={period:.0f} TCSPC channels (header)")
 
         self._log_line(f"Populated from {path.name}: " + ", ".join(applied))
         self._log_line(
@@ -2061,8 +2037,7 @@ class BatchPanel(QWidget):
             )
             return
         self._apply_dict({"scan": cfg.get("scan", {})}, with_calibration=False)
-        # With an auto line duration, tttrkit measures it from the first
-        # chunk, so the chunk size has to match for identical results.
+        # Memory and progress steps only — the result does not depend on it.
         chunk = self.state.file_runtime().get("chunk_size")
         if chunk:
             self._c_chunk.setValue(int(chunk))

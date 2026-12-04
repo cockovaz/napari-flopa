@@ -1,20 +1,26 @@
+"""Bidirectional alignment — tttrkit's procedures, in seconds.
+
+tttrkit takes and returns sync counts (nsync); these wrappers convert at the
+boundary, so the UI deals in seconds only.
+"""
+
+import warnings
+
 import numpy as np
 import xarray as xr
-from tttrkit.ptuio.reconstructor import SegmentReconstructor
-from tttrkit.ptuio.utils import (
-    _read_probe_chunk,
+from tttrkit.ptuio import (
+    bidirectional_profiles,
     estimate_bidirectional_prealign,
     estimate_bidirectional_shift,
 )
 
-from napari_flopa.core.io.config import nsync_to_seconds, seconds_to_nsync
+from napari_flopa.core.io.config import seconds_to_nsync
 
 DEFAULT_CHUNK_RECORDS = 500_000
 
 
-def _sync_rate_and_wrap(ptu_data: dict) -> tuple[float, int]:
-    constants = ptu_data["constants"]
-    return float(constants["repetition_rate"]), int(constants["wrap"])
+def _sync_rate(ptu_data: dict) -> float:
+    return float(ptu_data["reader"].header.sync_rate)
 
 
 def prealign(
@@ -29,29 +35,29 @@ def prealign(
     The marker delays on *config* are ignored: tttrkit probes with its own
     symmetric margin window and reports the offset it measures against that.
 
-    Returns the tttrkit dataset: ``forward`` / ``backward`` /
-    ``backward_aligned`` over ``pixel``, the scalar ``pixel_shift`` and
-    ``time_shift`` (seconds), and a ``time_axis`` coordinate (seconds, its
-    own dimension) covering the probed window.
+    Returns the tttrkit dataset in seconds: ``forward`` / ``backward`` /
+    ``backward_aligned`` over ``pixel``, the scalars ``pixel_shift`` and
+    ``time_shift``, ``durations_s`` (start to stop marker, per paired line)
+    and a ``time_axis`` coordinate covering the probed window.
     """
-    sync_rate, wrap = _sync_rate_and_wrap(ptu_data)
+    sync_rate = _sync_rate(ptu_data)
     try:
-        return estimate_bidirectional_prealign(
-            reader=ptu_data["reader"],
-            cfg=config,
-            laser_sync_rate=sync_rate,
-            wrap=wrap,
-            chunk_length=int(chunk_records),
+        result = estimate_bidirectional_prealign(
+            ptu_data["reader"],
+            config,
+            chunk_size=int(chunk_records),
             skip_chunks=int(skip_chunks),
             verbose=False,
         )
     except ValueError as e:
-        # tttrkit filters invalid line pairs out of the durations but not out
-        # of the intervals, so its result can fail to assemble.
         raise RuntimeError(
             f"Pre-alignment failed on this region: {e}\n"
             "Try a larger chunk size or skipping more chunks."
         ) from e
+    return result.assign(
+        time_shift=float(result["time_shift"].item()) / sync_rate,
+        durations_s=result["durations"] / sync_rate,
+    ).assign_coords(time_axis=result["time_axis"].values / sync_rate)
 
 
 def optimize_shift(
@@ -68,32 +74,33 @@ def optimize_shift(
     ``best_shift`` in the result is **relative** to the delays already on
     *config* — add it to both of them rather than assigning it.
 
-    tttrkit works in sync counts here; the returned shifts are converted back
-    to seconds so callers only ever deal with SI.
+    Returned in seconds: ``best_shift`` and the ``test_shift`` /
+    ``fit_shift`` coordinates. ``fit_converged`` says whether the Gaussian
+    fit converged (``fit`` is NaN otherwise), ``fit_used`` whether
+    ``best_shift`` is its peak (otherwise the test shift with the highest
+    score: the fit failed, or its peak lies outside the tested range), and
+    ``peak_at_edge`` whether the highest score is at an end of the range,
+    so the best shift may lie beyond it.
     """
-    sync_rate, wrap = _sync_rate_and_wrap(ptu_data)
-    result = estimate_bidirectional_shift(
-        reader=ptu_data["reader"],
-        config=config,
-        laser_sync_rate=sync_rate,
-        wrap=wrap,
-        max_shift=seconds_to_nsync(max_shift_s, sync_rate),
-        steps=int(steps),
-        chunk_length=int(chunk_records),
-        skip_chunks=int(skip_chunks),
-        verbose=False,
-    )
+    sync_rate = _sync_rate(ptu_data)
+    with warnings.catch_warnings():
+        # Reported through peak_at_edge, which the wizard shows
+        warnings.filterwarnings("ignore", "The highest score is at the edge")
+        result = estimate_bidirectional_shift(
+            ptu_data["reader"],
+            config,
+            max_shift=seconds_to_nsync(max_shift_s, sync_rate),
+            steps=int(steps),
+            chunk_size=int(chunk_records),
+            skip_chunks=int(skip_chunks),
+            verbose=False,
+        )
     return result.assign(
-        best_shift=nsync_to_seconds(result["best_shift"].item(), sync_rate)
+        best_shift=float(result["best_shift"].item()) / sync_rate
     ).assign_coords(
         test_shift=result["test_shift"].values / sync_rate,
         fit_shift=result["fit_shift"].values / sync_rate,
     )
-
-
-def fit_failed(result: xr.Dataset) -> bool:
-    """True when the Gaussian fit did not converge and ``fit`` is all NaN."""
-    return bool(np.isnan(np.asarray(result["fit"].values)).all())
 
 
 def segment_profiles(
@@ -110,47 +117,24 @@ def segment_profiles(
     line start marker — the same reference the pre-alignment plot uses — and
     describes the forward sweep; the backward one runs the other way through
     the same window. *line_duration_s* is the undelayed start-to-stop marker
-    time, i.e. where the stop marker really is.
+    time, i.e. where the stop marker really is; unless set, it is the one
+    image reconstruction uses (estimated from the first frame).
     """
-    sync_rate, wrap = _sync_rate_and_wrap(ptu_data)
-    chunk, parity = _read_probe_chunk(
-        ptu_data["reader"],
-        config,
-        wrap,
-        int(chunk_records),
-        int(skip_chunks),
-        False,
-    )
-    result = SegmentReconstructor(config, sync_rate).reconstruct(chunk)
-
-    photon_count = result["photon_count"].values
-    if len(photon_count) < 2:
-        raise RuntimeError(
-            "Not enough complete lines in this region to compare directions.\n"
-            "Try a larger chunk size."
+    sync_rate = _sync_rate(ptu_data)
+    try:
+        result = bidirectional_profiles(
+            ptu_data["reader"],
+            config,
+            chunk_size=int(chunk_records),
+            skip_chunks=int(skip_chunks),
         )
-
-    # Sum the same number of lines from each direction, or the profiles are
-    # not comparable in amplitude.
-    pairs = len(photon_count) // 2
-    even_lines = photon_count[0 : 2 * pairs : 2].sum(axis=0).astype(float)
-    odd_lines = photon_count[1 : 2 * pairs : 2].sum(axis=0).astype(float)
-
-    # reconstruct() fills line_duration in when it was left to be measured.
-    pixels = int(config.pixels)
-    window = (
-        config.line_duration
-        + config.line_stop_marker_delay
-        - config.line_start_marker_delay
+    except ValueError as e:
+        raise RuntimeError(
+            f"{e}\nTry a larger chunk size or skipping fewer chunks."
+        ) from e
+    return (
+        result["forward"].values.astype(float),
+        result["backward"].values.astype(float),
+        result["time_axis"].values / sync_rate,
+        float(result["line_duration"].item()) / sync_rate,
     )
-    centres = config.line_start_marker_delay + (np.arange(pixels) + 0.5) * (
-        window / pixels
-    )
-    time_axis = centres / sync_rate
-    line_duration_s = float(config.line_duration) / sync_rate
-
-    if parity == 0:
-        return even_lines, odd_lines, time_axis, line_duration_s
-    # The chunk starts on a backward line, so the reconstructor flipped the
-    # wrong rows: the directions swap and both profiles come out mirrored.
-    return odd_lines[::-1], even_lines[::-1], time_axis, line_duration_s
